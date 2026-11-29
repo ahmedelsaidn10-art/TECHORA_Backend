@@ -1,0 +1,1 @@
+# Chat history remains in the browser session; this feature does not store messages.\n
