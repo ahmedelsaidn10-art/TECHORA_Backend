@@ -112,6 +112,7 @@ def get_products(params):
     query = Product.query
     search = params.get("q", "").strip()
     category = params.get("category", "").strip()
+    brands = params.getlist("brand") if hasattr(params, "getlist") else []
     if search:
         pattern = f"%{search}%"
         query = query.filter(
@@ -119,39 +120,69 @@ def get_products(params):
                 Product.name.ilike(pattern),
                 Product.brand.ilike(pattern),
                 Product.category.ilike(pattern),
+                Product.specs.ilike(pattern),
             )
         )
     if category:
         query = query.filter(Product.category.ilike(category))
+    if brands:
+        query = query.filter(Product.brand.in_(brands))
+
+    display_price = db.func.coalesce(Product.price_egp, Product.price)
+    try:
+        minimum = params.get("min_price")
+        maximum = params.get("max_price")
+        min_price = Decimal(minimum) if minimum not in (None, "") else None
+        max_price = Decimal(maximum) if maximum not in (None, "") else None
+    except (InvalidOperation, ValueError, TypeError):
+        return error_response("Price filters must be numbers.", 400, "INVALID_PRICE_FILTER")
+    if any(value is not None and (not value.is_finite() or value < 0) for value in (min_price, max_price)):
+        return error_response("Price filters must be non-negative numbers.", 400, "INVALID_PRICE_FILTER")
+    if min_price is not None and max_price is not None and min_price > max_price:
+        return error_response("Minimum price cannot exceed maximum price.", 400, "INVALID_PRICE_FILTER")
+    if min_price is not None:
+        query = query.filter(display_price >= min_price)
+    if max_price is not None:
+        query = query.filter(display_price <= max_price)
 
     sort = params.get("sort", "").strip()
     if sort == "price-asc":
-        query = query.order_by(Product.price.asc())
+        query = query.order_by(display_price.asc(), Product.id.asc())
     elif sort == "price-desc":
-        query = query.order_by(Product.price.desc())
+        query = query.order_by(display_price.desc(), Product.id.asc())
     elif sort == "rating":
-        query = query.order_by(Product.rating.desc())
+        query = query.order_by(Product.rating.desc(), Product.id.asc())
     elif sort == "name":
-        query = query.order_by(Product.name.asc())
-    elif sort:
-        return error_response("sort must be price-asc, price-desc, rating, or name.", 400, "INVALID_SORT")
-    else:
+        query = query.order_by(Product.name.asc(), Product.id.asc())
+    elif sort == "newest":
+        query = query.order_by(Product.id.desc())
+    elif sort in ("", "recommended"):
         query = query.order_by(Product.id.asc())
+    else:
+        return error_response("sort must be price-asc, price-desc, rating, name, or newest.", 400, "INVALID_SORT")
 
     total = query.count()
     products = query.offset((page - 1) * limit).limit(limit).all()
-    return success_response(
-        "Products loaded.",
-        {
-            "products": [_product_data(product) for product in products],
-            "pagination": {
-                "page": page,
-                "limit": limit,
-                "total": total,
-                "pages": (total + limit - 1) // limit,
-            },
+    result = {
+        "products": [_product_data(product) for product in products],
+        "pagination": {
+            "page": page,
+            "limit": limit,
+            "total": total,
+            "pages": (total + limit - 1) // limit,
         },
-    )
+    }
+    if params.get("include_filters") == "1":
+        price_min, price_max = db.session.query(
+            db.func.min(display_price), db.func.max(display_price)
+        ).one()
+        result["filters"] = {
+            "categories": [row[0] for row in db.session.query(Product.category).distinct().order_by(Product.category).all()],
+            "brands": [row[0] for row in db.session.query(Product.brand).distinct().order_by(Product.brand).all()],
+            "minPrice": float(price_min or 0),
+            "maxPrice": float(price_max or 0),
+        }
+    return success_response("Products loaded.", result)
 
 
 def get_product(product_id):
