@@ -6,6 +6,7 @@ from app.core.responses import error_response, success_response
 from app.extensions import db
 from app.features.auth.service import get_authenticated_user
 from app.features.products.models import Product
+from app.features.reviews.models import ProductReview
 
 
 def _money(value, field, required=False):
@@ -81,7 +82,15 @@ def create_product(data):
 
 
 
-def _product_data(product):
+def _product_data(product, review_stats=None):
+    rating = float(product.rating)
+    review_count = product.reviews
+    if review_stats:
+        average, count = review_stats
+        if count:
+            rating = round(float(average), 2)
+            review_count = int(count)
+
     return {
         "id": product.id,
         "name": product.name,
@@ -89,8 +98,8 @@ def _product_data(product):
         "category": product.category,
         "price": float(product.price),
         "priceEgp": float(product.price_egp) if product.price_egp is not None else None,
-        "rating": float(product.rating),
-        "reviews": product.reviews,
+        "rating": rating,
+        "reviews": review_count,
         "specs": product.specs,
         "image": product.image,
         "badge": product.badge,
@@ -151,7 +160,15 @@ def get_products(params):
     elif sort == "price-desc":
         query = query.order_by(display_price.desc(), Product.id.asc())
     elif sort == "rating":
-        query = query.order_by(Product.rating.desc(), Product.id.asc())
+        average_rating = (
+            db.session.query(db.func.avg(ProductReview.rating))
+            .filter(ProductReview.product_id == Product.id)
+            .correlate(Product)
+            .scalar_subquery()
+        )
+        query = query.order_by(
+            db.func.coalesce(average_rating, Product.rating).desc(), Product.id.asc()
+        )
     elif sort == "name":
         query = query.order_by(Product.name.asc(), Product.id.asc())
     elif sort == "newest":
@@ -163,8 +180,22 @@ def get_products(params):
 
     total = query.count()
     products = query.offset((page - 1) * limit).limit(limit).all()
+    review_stats = {}
+    if products:
+        rows = (
+            db.session.query(
+                ProductReview.product_id,
+                db.func.avg(ProductReview.rating),
+                db.func.count(ProductReview.id),
+            )
+            .filter(ProductReview.product_id.in_([product.id for product in products]))
+            .group_by(ProductReview.product_id)
+            .all()
+        )
+        review_stats = {product_id: (average, count) for product_id, average, count in rows}
+
     result = {
-        "products": [_product_data(product) for product in products],
+        "products": [_product_data(product, review_stats.get(product.id)) for product in products],
         "pagination": {
             "page": page,
             "limit": limit,
@@ -189,4 +220,12 @@ def get_product(product_id):
     product = Product.query.get(product_id)
     if not product:
         return error_response("Product not found.", 404, "PRODUCT_NOT_FOUND")
-    return success_response("Product loaded.", _product_data(product))
+    review_stats = (
+        db.session.query(
+            db.func.avg(ProductReview.rating),
+            db.func.count(ProductReview.id),
+        )
+        .filter(ProductReview.product_id == product.id)
+        .first()
+    )
+    return success_response("Product loaded.", _product_data(product, review_stats))
