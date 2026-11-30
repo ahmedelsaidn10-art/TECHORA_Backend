@@ -160,14 +160,20 @@ def get_products(params):
     elif sort == "price-desc":
         query = query.order_by(display_price.desc(), Product.id.asc())
     elif sort == "rating":
-        average_rating = (
-            db.session.query(db.func.avg(ProductReview.rating))
-            .filter(ProductReview.product_id == Product.id)
-            .correlate(Product)
-            .scalar_subquery()
+        review_stats_for_sort = (
+            db.session.query(
+                ProductReview.product_id.label("product_id"),
+                db.func.avg(ProductReview.rating).label("average_rating"),
+            )
+            .group_by(ProductReview.product_id)
+            .subquery()
         )
-        query = query.order_by(
-            db.func.coalesce(average_rating, Product.rating).desc(), Product.id.asc()
+        query = query.outerjoin(
+            review_stats_for_sort,
+            review_stats_for_sort.c.product_id == Product.id,
+        ).order_by(
+            db.func.coalesce(review_stats_for_sort.c.average_rating, Product.rating).desc(),
+            Product.id.asc(),
         )
     elif sort == "name":
         query = query.order_by(Product.name.asc(), Product.id.asc())
@@ -178,7 +184,7 @@ def get_products(params):
     else:
         return error_response("sort must be price-asc, price-desc, rating, name, or newest.", 400, "INVALID_SORT")
 
-    total = query.count()
+    total = query.order_by(None).count()
     products = query.offset((page - 1) * limit).limit(limit).all()
     review_stats = {}
     if products:
